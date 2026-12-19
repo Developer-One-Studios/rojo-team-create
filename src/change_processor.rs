@@ -169,15 +169,17 @@ impl JobThreadContext {
         // of the tree. Calculate and apply all of these changes.
         let applied_patches = match event {
             VfsEvent::Create(path) | VfsEvent::Write(path) | VfsEvent::Remove(path) => {
-                match canonicalize_event_path(&self.vfs, &path) {
-                    Some(normalized) => self.apply_patches(normalized),
-                    None => {
-                        log::warn!(
-                            "Ignoring change to {}, no part of its path exists",
-                            path.display()
-                        );
-                        Vec::new()
-                    }
+                if let Some(canonicalized) = canonicalize_path(&self.vfs, &path) {
+                    self.apply_patches(canonicalized)
+                } else {
+                    // For us to reach this branch, two things have to happen (pending actual OS errors):
+                    // 1. The path needs to not exist in the VFS
+                    // 2. The path needs to not have a parent that exists in the VFS
+                    //
+                    // While it's possible that there's some world I'm not imagining, the only way this happens is
+                    // if the root of the path has been removed. In 99% of cases this is an impossibility.
+                    // For the remaining cases, they will have to deal with non-canon paths.
+                    self.apply_patches(path)
                 }
             }
             _ => {
@@ -295,25 +297,6 @@ impl JobThreadContext {
     }
 }
 
-/// Canonicalizes the path named by a filesystem event, even when that path or some of its
-/// ancestors no longer exist. Watcher events routinely name paths that are already gone: a removed
-/// file, every file inside a folder that was deleted as a whole (reported after the folder itself
-/// is gone), or a file deleted right after it was written. The deepest ancestor that still exists
-/// is canonicalized and the missing rest of the path is joined back onto it.
-fn canonicalize_event_path(vfs: &Vfs, path: &Path) -> Option<PathBuf> {
-    path.ancestors().find_map(|ancestor| {
-        let normalized = vfs.canonicalize(ancestor).ok()?;
-        let missing = path
-            .strip_prefix(ancestor)
-            .expect("an ancestor is always a prefix of its path");
-        Some(if missing.as_os_str().is_empty() {
-            normalized
-        } else {
-            normalized.join(missing)
-        })
-    })
-}
-
 fn compute_and_apply_changes(tree: &mut RojoTree, vfs: &Vfs, id: Ref) -> Option<AppliedPatchSet> {
     let metadata = tree
         .get_metadata(id)
@@ -404,10 +387,116 @@ fn compute_and_apply_changes(tree: &mut RojoTree, vfs: &Vfs, id: Ref) -> Option<
     Some(applied_patch_set)
 }
 
+/// Canonicalizes a path. If the path no longer exists in the VFS, this
+/// function traverses up the path and attempts to canonicalize it as best
+/// it can.
+fn canonicalize_path(vfs: &Vfs, path: &Path) -> Option<PathBuf> {
+    if let Ok(path) = vfs.canonicalize(path) {
+        Some(path)
+    } else {
+        match (path.parent(), path.file_name()) {
+            (Some(parent), Some(file_name)) => {
+                // Given paths are not usually very deep, this shouldn't have
+                // any serious performance implications but it may be worth
+                // exploring a non-recursive version of this in the future.
+                canonicalize_path(vfs, parent).map(|p| p.join(file_name))
+            }
+            (_, _) => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
+
     use memofs::{InMemoryFs, VfsSnapshot};
+
+    use crate::{InstanceContext, InstanceSnapshot};
+
+    fn job_thread_context(vfs: Arc<Vfs>, path: &Path) -> anyhow::Result<JobThreadContext> {
+        let mut tree = RojoTree::new(InstanceSnapshot::new());
+        let root_id = tree.get_root_id();
+        let snapshot = snapshot_from_vfs(&InstanceContext::new(), &vfs, path)?;
+        let patch_set = compute_patch_set(snapshot, &tree, root_id);
+        apply_patch_set(&mut tree, patch_set);
+
+        Ok(JobThreadContext {
+            tree: Arc::new(Mutex::new(tree)),
+            vfs,
+            message_queue: Default::default(),
+        })
+    }
+
+    /// See https://github.com/rojo-rbx/rojo/issues/1315
+    ///
+    /// Long story short, the change processor crashed when it couldn't resolve
+    /// the parent of a removed file. This happens when a directory is deleted,
+    /// as by the time events for children are received, their parent is gone.
+    #[test]
+    fn remove_child() {
+        let _ = env_logger::try_init();
+
+        let mut imfs = InMemoryFs::new();
+        imfs.load_snapshot(
+            "/root",
+            VfsSnapshot::dir([
+                (
+                    "default.project.json",
+                    VfsSnapshot::file(r#"{ "name": "remove_child", "tree": { "$path": "src" } }"#),
+                ),
+                (
+                    "src",
+                    VfsSnapshot::dir([(
+                        "dummy.txt",
+                        VfsSnapshot::file("Ack! An exclamation of despair."),
+                    )]),
+                ),
+            ]),
+        )
+        .unwrap();
+
+        let vfs = Arc::new(Vfs::new(imfs));
+        let context = job_thread_context(Arc::clone(&vfs), Path::new("/root")).unwrap();
+
+        vfs.remove_dir_all(PathBuf::from("/root").join("src"))
+            .unwrap();
+
+        context.handle_vfs_event(VfsEvent::Remove(
+            PathBuf::from("/root").join("src").join("dummy.txt"),
+        ));
+    }
+
+    #[test]
+    fn write_child() {
+        let mut imfs = InMemoryFs::new();
+        imfs.load_snapshot(
+            "/root",
+            VfsSnapshot::dir([
+                (
+                    "default.project.json",
+                    VfsSnapshot::file(r#"{ "name": "remove_child", "tree": { "$path": "src" } }"#),
+                ),
+                (
+                    "src",
+                    VfsSnapshot::dir([(
+                        "dummy.txt",
+                        VfsSnapshot::file("Ack! An exclamation of despair."),
+                    )]),
+                ),
+            ]),
+        )
+        .unwrap();
+
+        let vfs = Arc::new(Vfs::new(imfs));
+        let context = job_thread_context(Arc::clone(&vfs), Path::new("/root")).unwrap();
+
+        vfs.remove_dir_all(PathBuf::from("/root")).unwrap();
+
+        context.handle_vfs_event(VfsEvent::Write(
+            PathBuf::from("/root").join("src").join("dummy.txt"),
+        ));
+    }
 
     fn project_vfs() -> Vfs {
         let mut imfs = InMemoryFs::new();
@@ -423,34 +512,31 @@ mod test {
     }
 
     #[test]
-    fn canonicalize_event_path_existing() {
+    fn canonicalize_path_existing() {
         let vfs = project_vfs();
 
         assert_eq!(
-            canonicalize_event_path(&vfs, Path::new("/project/src/../src/kept.lua")),
+            canonicalize_path(&vfs, Path::new("/project/src/../src/kept.lua")),
             Some(PathBuf::from("/project/src/kept.lua"))
         );
     }
 
     #[test]
-    fn canonicalize_event_path_inside_removed_folder() {
+    fn canonicalize_path_inside_removed_folder() {
         let vfs = project_vfs();
 
         // A file inside a folder that was deleted as a whole: neither the file nor its parent
         // exists anymore, which used to crash the change processor.
         assert_eq!(
-            canonicalize_event_path(&vfs, Path::new("/project/src/../src/stuff/init.lua")),
+            canonicalize_path(&vfs, Path::new("/project/src/../src/stuff/init.lua")),
             Some(PathBuf::from("/project/src/stuff/init.lua"))
         );
     }
 
     #[test]
-    fn canonicalize_event_path_nothing_exists() {
+    fn canonicalize_path_nothing_exists() {
         let vfs = project_vfs();
 
-        assert_eq!(
-            canonicalize_event_path(&vfs, Path::new("missing/init.lua")),
-            None
-        );
+        assert_eq!(canonicalize_path(&vfs, Path::new("missing/init.lua")), None);
     }
 }
